@@ -61,7 +61,9 @@
 using Concentus.Common;
 using Concentus;
 using System;
+using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
 
 namespace Concentus.Common
 {
@@ -71,6 +73,7 @@ namespace Concentus.Common
     public class SpeexResampler : IResampler
     {
         private const int FIXED_STACK_ALLOC = 8192;
+        private float[] ystack_buffer;
 
         #region Encoder state
 
@@ -99,6 +102,41 @@ namespace Concentus.Common
         private float[] mem = null;
         private float[] sinc_table = null;
         private int sinc_table_length = 0;
+
+        // The sinc tables, shared: a table depends only on the quality, the ratio and the filter length, and is only read once
+        //  built. Of 44.1 kHz to 48 kHz of quality 4 a table is 37 KB; of a server of 1000 streams resampled, each of a table
+        //  of its own was 37 MB of the same numbers, never in a cache, and resampling cost 2.5 times what it did of one.
+        private sealed class SharedTable
+        {
+            public bool Direct;
+            public int Quality, FiltLen, Rate;
+            public float Cutoff;
+            public float[] Table;
+        }
+
+        private static readonly List<SharedTable> SharedTables = new List<SharedTable>();
+        private const int MaxSharedTables = 64;
+
+        // Rate: den_rate of a direct table, oversample of an interpolated one
+        private static float[] SincTable(bool direct, int quality, int filtLen, int rate, float cutoff, Func<float[]> build)
+        {
+            lock (SharedTables)
+            {
+                foreach (var shared in SharedTables)
+                {
+                    if (shared.Direct == direct && shared.Quality == quality && shared.FiltLen == filtLen && shared.Rate == rate && shared.Cutoff == cutoff)
+                        return shared.Table;
+                }
+            }
+            float[] table = build();
+            lock (SharedTables)
+            {
+                // of rates without number, the tables past the first 64 each of its resampler, as before
+                if (SharedTables.Count < MaxSharedTables)
+                    SharedTables.Add(new SharedTable { Direct = direct, Quality = quality, FiltLen = filtLen, Rate = rate, Cutoff = cutoff, Table = table });
+            }
+            return table;
+        }
         private resampler_basic_func resampler_ptr = null;
 
         int in_stride = 0;
@@ -319,17 +357,21 @@ namespace Concentus.Common
                 int iptr = input_ptr + last_sample;
 
                 int j = 0;
-                sum = 0;
-                int stop = N - (N % Vector<float>.Count);
-                while (j < stop)
+                // four sums, of their own chains of adds rather than one: of one, each add waited for the last
+                int W = Vector<float>.Count;
+                ref float taps = ref this.sinc_table[sinct];
+                ref float samples = ref MemoryMarshal.GetReference(input.Slice(iptr, N));
+                Vector<float> acc0 = Vector<float>.Zero, acc1 = Vector<float>.Zero, acc2 = Vector<float>.Zero, acc3 = Vector<float>.Zero;
+                for (; j + 4 * W <= N; j += 4 * W)
                 {
-                    // use Dot() as a proxy for Sum()
-                    sum += Vector.Dot(Vector<float>.One,
-                        Vector.Multiply(
-                            new Vector<float>(this.sinc_table, sinct + j),
-                            new Vector<float>(input.Slice(iptr + j, Vector<float>.Count))));
-                    j += Vector<float>.Count;
+                    acc0 += Vector.LoadUnsafe(ref taps, (nuint)j) * Vector.LoadUnsafe(ref samples, (nuint)j);
+                    acc1 += Vector.LoadUnsafe(ref taps, (nuint)(j + W)) * Vector.LoadUnsafe(ref samples, (nuint)(j + W));
+                    acc2 += Vector.LoadUnsafe(ref taps, (nuint)(j + 2 * W)) * Vector.LoadUnsafe(ref samples, (nuint)(j + 2 * W));
+                    acc3 += Vector.LoadUnsafe(ref taps, (nuint)(j + 3 * W)) * Vector.LoadUnsafe(ref samples, (nuint)(j + 3 * W));
                 }
+                for (; j + W <= N; j += W)
+                    acc0 += Vector.LoadUnsafe(ref taps, (nuint)j) * Vector.LoadUnsafe(ref samples, (nuint)j);
+                sum = Vector.Sum((acc0 + acc1) + (acc2 + acc3));
                 while (j < N)
                 {
                     sum += this.sinc_table[sinct + j] * input[iptr + j];
@@ -440,22 +482,21 @@ namespace Concentus.Common
 
             if (this.den_rate <= 16 * (this.oversample + 8))
             {
-                int i;
-                if (this.sinc_table == null)
-                    this.sinc_table = new float[this.filt_len * this.den_rate];
-                else if (this.sinc_table_length < this.filt_len * this.den_rate)
+                int filtLen = this.filt_len, denRate = this.den_rate, quality = this.quality;
+                float cutoff = this.cutoff;
+                this.sinc_table = SincTable(true, quality, filtLen, denRate, cutoff, () =>
                 {
-                    this.sinc_table = new float[this.filt_len * this.den_rate];
-                    this.sinc_table_length = this.filt_len * this.den_rate;
-                }
-                for (i = 0; i < this.den_rate; i++)
-                {
-                    int j;
-                    for (j = 0; j < this.filt_len; j++)
+                    float[] table = new float[filtLen * denRate];
+                    for (int i = 0; i < denRate; i++)
                     {
-                        this.sinc_table[i * this.filt_len + j] = sinc(this.cutoff, ((j - (int)this.filt_len / 2 + 1) - ((float)i) / this.den_rate), this.filt_len, QualityMapping.quality_map[this.quality].window_func);
+                        for (int j = 0; j < filtLen; j++)
+                        {
+                            table[i * filtLen + j] = sinc(cutoff, ((j - (int)filtLen / 2 + 1) - ((float)i) / denRate), filtLen, QualityMapping.quality_map[quality].window_func);
+                        }
                     }
-                }
+                    return table;
+                });
+                this.sinc_table_length = this.sinc_table.Length;
 
 #if NET6_0_OR_GREATER
 #if DEBUG
@@ -475,16 +516,16 @@ namespace Concentus.Common
             }
             else
             {
-                int i;
-                if (this.sinc_table == null)
-                    this.sinc_table = new float[this.filt_len * this.oversample + 8];
-                else if (this.sinc_table_length < this.filt_len * this.oversample + 8)
+                int filtLen = this.filt_len, oversample = this.oversample, quality = this.quality;
+                float cutoff = this.cutoff;
+                this.sinc_table = SincTable(false, quality, filtLen, oversample, cutoff, () =>
                 {
-                    this.sinc_table = new float[this.filt_len * this.oversample + 8];
-                    this.sinc_table_length = this.filt_len * this.oversample + 8;
-                }
-                for (i = -4; i < (int)(this.oversample * this.filt_len + 4); i++)
-                    this.sinc_table[i + 4] = sinc(this.cutoff, (i / (float)this.oversample - this.filt_len / 2), this.filt_len, QualityMapping.quality_map[this.quality].window_func);
+                    float[] table = new float[filtLen * oversample + 8];
+                    for (int i = -4; i < (int)(oversample * filtLen + 4); i++)
+                        table[i + 4] = sinc(cutoff, (i / (float)oversample - filtLen / 2), filtLen, QualityMapping.quality_map[quality].window_func);
+                    return table;
+                });
+                this.sinc_table_length = this.sinc_table.Length;
                 this.resampler_ptr = resampler_basic_interpolate_single;
                 /*fprintf (stderr, "resampler uses interpolated sinc table and normalised cutoff %f\n", cutoff);*/
             }
@@ -771,7 +812,10 @@ namespace Concentus.Common
             int x = channel_index * this.mem_alloc_size;
             int xlen = this.mem_alloc_size - (this.filt_len - 1);
             int ylen = (olen < FIXED_STACK_ALLOC) ? olen : FIXED_STACK_ALLOC;
-            float[] ystack = new float[ylen];
+            // kept, as large as the largest chunk yet: every value read of it is written of this chunk first
+            if (this.ystack_buffer == null || this.ystack_buffer.Length < ylen)
+                this.ystack_buffer = new float[ylen];
+            Span<float> ystack = this.ystack_buffer.AsSpan(0, ylen);
 
             this.out_stride = 1;
 
@@ -792,7 +836,20 @@ namespace Concentus.Common
                 {
                     if (input != null)
                     {
-                        for (j = 0; j < ichunk; ++j)
+                        j = 0;
+#if NET8_0_OR_GREATER
+                        // of one channel, of whole vectors: each value as the loop below converts it
+                        if (istride_save == 1)
+                        {
+                            for (; j + Vector<short>.Count <= ichunk; j += Vector<short>.Count)
+                            {
+                                Vector.Widen(new Vector<short>(input.Slice(input_ptr + j)), out Vector<int> lo, out Vector<int> hi);
+                                Vector.ConvertToSingle(lo).CopyTo(this.mem.AsSpan(x + j + this.filt_len - 1));
+                                Vector.ConvertToSingle(hi).CopyTo(this.mem.AsSpan(x + j + this.filt_len - 1 + Vector<int>.Count));
+                            }
+                        }
+#endif
+                        for (; j < ichunk; ++j)
                             this.mem[x + j + this.filt_len - 1] = input[input_ptr + j * istride_save];
                     }
                     else
@@ -809,7 +866,21 @@ namespace Concentus.Common
                     ochunk = 0;
                 }
 
-                for (j = 0; j < ochunk + omagic; ++j)
+                j = 0;
+#if NET8_0_OR_GREATER
+                // of one channel, of whole vectors: clamped then truncated, as FLOAT2INT of each
+                if (ostride_save == 1)
+                {
+                    Vector<float> min = new Vector<float>(short.MinValue), max = new Vector<float>(short.MaxValue);
+                    for (; j + Vector<short>.Count <= ochunk + omagic; j += Vector<short>.Count)
+                    {
+                        Vector<int> lo = Vector.ConvertToInt32(Vector.Min(Vector.Max(new Vector<float>(ystack.Slice(j)), min), max));
+                        Vector<int> hi = Vector.ConvertToInt32(Vector.Min(Vector.Max(new Vector<float>(ystack.Slice(j + Vector<int>.Count)), min), max));
+                        Vector.Narrow(lo, hi).CopyTo(output.Slice(output_ptr + j));
+                    }
+                }
+#endif
+                for (; j < ochunk + omagic; ++j)
                 {
                     output[output_ptr + j * ostride_save] = FLOAT2INT(ystack[j]);
                 }

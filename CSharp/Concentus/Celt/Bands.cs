@@ -41,6 +41,11 @@ namespace Concentus.Celt
     using Concentus.Common.CPlusPlus;
     using System;
     using System.Diagnostics;
+    using System.Numerics;
+    using System.Runtime.InteropServices;
+#if NET7_0_OR_GREATER
+    using System.Runtime.Intrinsics;
+#endif
 
     internal static class Bands
     {
@@ -102,6 +107,34 @@ namespace Concentus.Celt
         }
 
         /* Compute the amplitude (sqrt energy) in each of the bands */
+#if NET8_0_OR_GREATER
+        // compute_band_energies' sum of a band, of whole vectors then of the rest, exactly as its scalar: of each,
+        //  MAC16_16 of EXTRACT16(SHR32(x, shift)), or of SHL32(x, -shift) - of wrapping int sums, of any order the same
+        private static int BandEnergy(Span<int> x, int shift)
+        {
+            int j = 0, sum = 0;
+            if (Vector.IsHardwareAccelerated && x.Length >= Vector<int>.Count)
+            {
+                ref int xr = ref MemoryMarshal.GetReference(x);
+                Vector<int> acc = Vector<int>.Zero;
+                for (; j <= x.Length - Vector<int>.Count; j += Vector<int>.Count)
+                {
+                    Vector<int> v = Vector.LoadUnsafe(ref xr, (nuint)j);
+                    v = shift > 0 ? Vector.ShiftRightArithmetic(v, shift) : Vector.ShiftLeft(v, -shift);
+                    v = Vector.ShiftRightArithmetic(Vector.ShiftLeft(v, 16), 16);
+                    acc += v * v;
+                }
+                sum = Vector.Sum(acc);
+            }
+            for (; j < x.Length; j++)
+            {
+                int v = shift > 0 ? Inlines.EXTRACT16(Inlines.SHR32(x[j], shift)) : Inlines.EXTRACT16(Inlines.SHL32(x[j], -shift));
+                sum = Inlines.MAC16_16(sum, v, v);
+            }
+            return sum;
+        }
+#endif
+
         internal static void compute_band_energies(CeltMode m, int[][] X, int[][] bandE, int end, int C, int LM)
         {
             int i, c, N;
@@ -121,6 +154,9 @@ namespace Concentus.Celt
                     {
                         int shift = Inlines.celt_ilog2(maxval) - 14 + (((m.logN[i] >> EntropyCoder.BITRES) + LM + 1) >> 1);
                         j = eBands[i] << LM;
+#if NET8_0_OR_GREATER
+                        sum = BandEnergy(X[c].AsSpan(j, (eBands[i + 1] - eBands[i]) << LM), shift);
+#else
                         if (shift > 0)
                         {
                             do
@@ -136,6 +172,7 @@ namespace Concentus.Celt
                                        Inlines.EXTRACT16(Inlines.SHL32(X[c][j], -shift)));
                             } while (++j < eBands[i + 1] << LM);
                         }
+#endif
                         /* We're adding one here to ensure the normalized band isn't larger than unity norm */
                         bandE[c][i] = CeltConstants.EPSILON + Inlines.VSHR32(Inlines.celt_sqrt(sum), -shift);
                     }
@@ -164,10 +201,24 @@ namespace Concentus.Celt
                     shift = Inlines.celt_zlog2(bandE[c][i]) - 13;
                     E = Inlines.VSHR32(bandE[c][i], shift);
                     g = Inlines.EXTRACT16(Inlines.celt_rcp(Inlines.SHL32(E, 3)));
-                    j = M * eBands[i]; do
+                    j = M * eBands[i];
+#if NET7_0_OR_GREATER
+                    // of whole vectors: of each lane the operations of the loop below
+                    if (Vector.IsHardwareAccelerated)
+                    {
+                        int[] f = freq[c], x = X[c];
+                        for (; j + Vector<int>.Count <= M * eBands[i + 1]; j += Vector<int>.Count)
+                        {
+                            Vector<int> v = new Vector<int>(f, j);
+                            v = shift > 1 ? Vector.ShiftRightArithmetic(v, shift - 1) : Vector.ShiftLeft(v, 1 - shift);
+                            Vector.ShiftRightArithmetic(v * g, 15).CopyTo(x, j);
+                        }
+                    }
+#endif
+                    for (; j < M * eBands[i + 1]; j++)
                     {
                         X[c][j] = Inlines.MULT16_16_Q15(Inlines.VSHR32(freq[c][j], shift - 1), g);
-                    } while (++j < M * eBands[i + 1]);
+                    }
                 } while (++i < end);
             } while (++c < C);
         }
@@ -419,6 +470,30 @@ namespace Concentus.Celt
         }
 
         /* Decide whether we should spread the pulses in the current frame */
+#if NET8_0_OR_GREATER
+        // spreading_decision's rough CDF of whole vectors, exactly as its scalar: of each, x2N = MULT16_16(MULT16_16_Q15(x, x), N),
+        //  counted below 0.25, 0.0625 and 0.015625 in Q13 - of a mask of -1 of each below, taken off the count. The values done back
+        private static int CountBelowVector(Span<int> x, int N, ref int t0, ref int t1, ref int t2)
+        {
+            int n = Vector.IsHardwareAccelerated ? x.Length - x.Length % Vector<int>.Count : 0;
+            ref int xr = ref MemoryMarshal.GetReference(x);
+            Vector<int> vn = new Vector<int>(N), c0 = Vector<int>.Zero, c1 = Vector<int>.Zero, c2 = Vector<int>.Zero;
+            Vector<int> q0 = new Vector<int>(2048), q1 = new Vector<int>(512), q2 = new Vector<int>(128);
+            for (int i = 0; i < n; i += Vector<int>.Count)
+            {
+                Vector<int> v = Vector.LoadUnsafe(ref xr, (nuint)i);
+                Vector<int> x2N = Vector.ShiftRightArithmetic(v * v, 15) * vn;
+                c0 -= Vector.LessThan(x2N, q0);
+                c1 -= Vector.LessThan(x2N, q1);
+                c2 -= Vector.LessThan(x2N, q2);
+            }
+            t0 += Vector.Sum(c0);
+            t1 += Vector.Sum(c1);
+            t2 += Vector.Sum(c2);
+            return n;
+        }
+#endif
+
         internal static int spreading_decision(CeltMode m, int[][] X, ref int average,
               int last_decision, ref int hf_average, ref int tapset_decision, int update_hf,
               int end, int C, int M)
@@ -437,20 +512,25 @@ namespace Concentus.Celt
             }
 
             c = 0;
+            Span<int> tcount = stackalloc int[3];
 
             do
             {
                 for (i = 0; i < end; i++)
                 {
                     int j, N, tmp = 0;
-                    int[] tcount = { 0, 0, 0 };
+                    tcount.Clear();
                     int[] x = X[c];
                     int x_ptr = M * eBands[i];
                     N = M * (eBands[i + 1] - eBands[i]);
                     if (N <= 8)
                         continue;
                     /* Compute rough CDF of |x[j]| */
-                    for (j = x_ptr; j < N + x_ptr; j++)
+                    j = x_ptr;
+#if NET8_0_OR_GREATER
+                    j += CountBelowVector(x.AsSpan(x_ptr, N), N, ref tcount[0], ref tcount[1], ref tcount[2]);
+#endif
+                    for (; j < N + x_ptr; j++)
                     {
                         int x2N; /* Q13 */
 
@@ -544,7 +624,7 @@ namespace Concentus.Celt
             int i, j;
             int N;
             N = N0 * stride;
-            int[] tmp = new int[N];
+            Span<int> tmp = stackalloc int[N];
 
             Inlines.OpusAssert(stride > 0);
             if (hadamard != 0)
@@ -570,7 +650,7 @@ namespace Concentus.Celt
                 }
             }
 
-            tmp.AsSpan(0, N).CopyTo(X.Slice(X_ptr));
+            tmp.Slice(0, N).CopyTo(X.Slice(X_ptr));
         }
 
         internal static void interleave_hadamard(Span<int> X, int X_ptr, int N0, int stride, int hadamard)
@@ -578,7 +658,7 @@ namespace Concentus.Celt
             int i, j;
             int N;
             N = N0 * stride;
-            int[] tmp = new int[N];
+            Span<int> tmp = stackalloc int[N];
 
             if (hadamard != 0)
             {
@@ -602,7 +682,7 @@ namespace Concentus.Celt
                 }
             }
 
-            tmp.AsSpan(0, N).CopyTo(X.Slice(X_ptr));
+            tmp.Slice(0, N).CopyTo(X.Slice(X_ptr));
         }
 
         internal static void haar1(Span<int> X, int X_ptr, int N0, int stride)
@@ -623,13 +703,49 @@ namespace Concentus.Celt
             }
         }
 
-        internal static void haar1ZeroOffset(int[] X, int N0, int stride)
+        internal static void haar1ZeroOffset(Span<int> X, int N0, int stride)
         {
             int i, j;
             N0 >>= 1;
-            for (i = 0; i < stride; i++)
+            j = 0;
+#if NET7_0_OR_GREATER
+            // Of a stride of 1 or 2 a pair's two values are next to each other, or two apart: four values at a time, of each
+            // its other of the pair shuffled to its lane - the sum of the first of a pair, the difference of the second
+            if (Vector128.IsHardwareAccelerated && stride <= 2)
             {
-                for (j = 0; j < N0; j++)
+                Vector128<int> other = stride == 1 ? Vector128.Create(1, 0, 3, 2) : Vector128.Create(2, 3, 0, 1);
+                Vector128<int> sign = stride == 1 ? Vector128.Create(1, -1, 1, -1) : Vector128.Create(1, 1, -1, -1);
+                Vector128<int> q = Vector128.Create((int)((short)(0.5 + (.70710678f) * (((int)1) << (15))))), round = Vector128.Create(1 << 14);
+                int at = 0;
+                for (; at + 4 <= 2 * N0 * stride; at += 4)
+                {
+                    Vector128<int> t = q * Vector128.Create((ReadOnlySpan<int>)X.Slice(at, 4));
+                    ((((Vector128.Shuffle(t, other) + t * sign + round) >> 15) << 16) >> 16).CopyTo(X.Slice(at, 4));
+                }
+                j = at / (2 * stride);
+            }
+#endif
+            // the pairs in the order of memory, not of i first: each pair is of its own two values alone
+            for (; j < N0; j++)
+            {
+                i = 0;
+#if NET7_0_OR_GREATER
+                if (Vector.IsHardwareAccelerated && stride >= Vector<int>.Count)
+                {
+                    Vector<int> q = new Vector<int>(((short)(0.5 + (.70710678f) * (((int)1) << (15)))));
+                    Vector<int> round = new Vector<int>(1 << 14);
+                    for (; i <= stride - Vector<int>.Count; i += Vector<int>.Count)
+                    {
+                        int at = i + (stride * 2 * j);
+                        Vector<int> tmp1 = q * new Vector<int>(X.Slice(at));
+                        Vector<int> tmp2 = q * new Vector<int>(X.Slice(at + stride));
+                        // EXTRACT16(PSHR32(x, 15)): rounded, shifted, then of its low 16 bits sign extended
+                        Vector.ShiftRightArithmetic(Vector.ShiftLeft(Vector.ShiftRightArithmetic(tmp1 + tmp2 + round, 15), 16), 16).CopyTo(X.Slice(at));
+                        Vector.ShiftRightArithmetic(Vector.ShiftLeft(Vector.ShiftRightArithmetic(tmp1 - tmp2 + round, 15), 16), 16).CopyTo(X.Slice(at + stride));
+                    }
+                }
+#endif
+                for (; i < stride; i++)
                 {
                     int tmpidx = i + (stride * 2 * j);
                     int tmp1, tmp2;
@@ -641,10 +757,11 @@ namespace Concentus.Celt
             }
         }
 
+        private static readonly short[] exp2_table8 =
+               {16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048};
+
         internal static int compute_qn(int N, int b, int offset, int pulse_cap, int stereo)
         {
-            short[] exp2_table8 =
-               {16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048};
             int qn, qb;
             int N2 = 2 * N - 1;
             if (stereo != 0 && N == 2)
@@ -673,7 +790,7 @@ namespace Concentus.Celt
             return qn;
         }
 
-        internal class band_ctx
+        internal struct band_ctx
         {
             internal int encode;
             internal CeltMode m;
@@ -687,7 +804,7 @@ namespace Concentus.Celt
             internal uint seed;
         };
 
-        internal class split_ctx
+        internal struct split_ctx
         {
             internal int inv;
             internal int imid;
@@ -697,7 +814,7 @@ namespace Concentus.Celt
             internal int qalloc;
         };
         
-        internal static void compute_theta_decode(band_ctx ctx, split_ctx sctx, ReadOnlySpan<byte> encodedData,
+        internal static void compute_theta_decode(ref band_ctx ctx, ref split_ctx sctx, ReadOnlySpan<byte> encodedData,
               Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int N, ref int b, int B, int B0,
               int LM,
               int stereo, ref int fill)
@@ -847,7 +964,7 @@ namespace Concentus.Celt
             sctx.qalloc = qalloc;
         }
 
-        internal static void compute_theta_encode(band_ctx ctx, split_ctx sctx, Span<byte> encodedData,
+        internal static void compute_theta_encode(ref band_ctx ctx, ref split_ctx sctx, Span<byte> encodedData,
                Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int N, ref int b, int B, int B0,
               int LM,
               int stereo, ref int fill)
@@ -997,7 +1114,7 @@ namespace Concentus.Celt
             sctx.qalloc = qalloc;
         }
 
-        internal static uint quant_band_n1_encode(band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int b,
+        internal static uint quant_band_n1_encode(ref band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int b,
                  Span<int> lowband_out, int lowband_out_ptr)
         {
             int resynth = 0;
@@ -1034,7 +1151,7 @@ namespace Concentus.Celt
             return 1;
         }
 
-        internal static uint quant_band_n1_decode(band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int b,
+        internal static uint quant_band_n1_decode(ref band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr, int b,
                  Span<int> lowband_out, int lowband_out_ptr)
         {
             int resynth = 1;
@@ -1075,7 +1192,7 @@ namespace Concentus.Celt
            It can split the band in two and transmit the energy difference with
            the two half-bands. It can be called recursively so bands can end up being
            split in 8 parts. */
-        internal static uint quant_partition_encode(band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr,
+        internal static uint quant_partition_encode(ref band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr,
             int N, int b, int B, Span<int> lowband, int lowband_ptr,
             int LM,
             int gain, int fill)
@@ -1120,7 +1237,7 @@ namespace Concentus.Celt
 
                 B = (B + 1) >> 1;
 
-                compute_theta_encode(ctx, sctx, encodedData, X, X_ptr, X, Y, N, ref b, B, B0, LM, 0, ref fill);
+                compute_theta_encode(ref ctx, ref sctx, encodedData, X, X_ptr, X, Y, N, ref b, B, B0, LM, 0, ref fill);
 
                 imid = sctx.imid;
                 iside = sctx.iside;
@@ -1152,24 +1269,24 @@ namespace Concentus.Celt
                 rebalance = ctx.remaining_bits;
                 if (mbits >= sbits)
                 {
-                    cm = quant_partition_encode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm = quant_partition_encode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM,
                           Inlines.MULT16_16_P15(gain, mid), fill);
                     rebalance = mbits - (rebalance - ctx.remaining_bits);
                     if (rebalance > 3 << EntropyCoder.BITRES && itheta != 0)
                         sbits += rebalance - (3 << EntropyCoder.BITRES);
-                    cm |= quant_partition_encode(ctx, encodedData, X, Y, N, sbits, B,
+                    cm |= quant_partition_encode(ref ctx, encodedData, X, Y, N, sbits, B,
                           lowband, next_lowband2, LM,
                           Inlines.MULT16_16_P15(gain, side), fill >> B) << (B0 >> 1);
                 }
                 else {
-                    cm = quant_partition_encode(ctx, encodedData, X, Y, N, sbits, B,
+                    cm = quant_partition_encode(ref ctx, encodedData, X, Y, N, sbits, B,
                           lowband, next_lowband2, LM,
                           Inlines.MULT16_16_P15(gain, side), fill >> B) << (B0 >> 1);
                     rebalance = sbits - (rebalance - ctx.remaining_bits);
                     if (rebalance > 3 << EntropyCoder.BITRES && itheta != 16384)
                         mbits += rebalance - (3 << EntropyCoder.BITRES);
-                    cm |= quant_partition_encode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm |= quant_partition_encode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM,
                           Inlines.MULT16_16_P15(gain, mid), fill);
                 }
@@ -1253,7 +1370,7 @@ namespace Concentus.Celt
            It can split the band in two and transmit the energy difference with
            the two half-bands. It can be called recursively so bands can end up being
            split in 8 parts. */
-        internal static uint quant_partition_decode(band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr,
+        internal static uint quant_partition_decode(ref band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr,
             int N, int b, int B, Span<int> lowband, int lowband_ptr,
             int LM,
             int gain, int fill)
@@ -1298,7 +1415,7 @@ namespace Concentus.Celt
 
                 B = (B + 1) >> 1;
 
-                compute_theta_decode(ctx, sctx, encodedData, X, X_ptr, X, Y, N, ref b, B, B0, LM, 0, ref fill);
+                compute_theta_decode(ref ctx, ref sctx, encodedData, X, X_ptr, X, Y, N, ref b, B, B0, LM, 0, ref fill);
 
                 imid = sctx.imid;
                 iside = sctx.iside;
@@ -1330,25 +1447,25 @@ namespace Concentus.Celt
                 rebalance = ctx.remaining_bits;
                 if (mbits >= sbits)
                 {
-                    cm = quant_partition_decode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm = quant_partition_decode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM,
                           Inlines.MULT16_16_P15(gain, mid), fill);
                     rebalance = mbits - (rebalance - ctx.remaining_bits);
                     if (rebalance > 3 << EntropyCoder.BITRES && itheta != 0)
                         sbits += rebalance - (3 << EntropyCoder.BITRES);
-                    cm |= quant_partition_decode(ctx, encodedData, X, Y, N, sbits, B,
+                    cm |= quant_partition_decode(ref ctx, encodedData, X, Y, N, sbits, B,
                           lowband, next_lowband2, LM,
                           Inlines.MULT16_16_P15(gain, side), fill >> B) << (B0 >> 1);
                 }
                 else
                 {
-                    cm = quant_partition_decode(ctx, encodedData, X, Y, N, sbits, B,
+                    cm = quant_partition_decode(ref ctx, encodedData, X, Y, N, sbits, B,
                           lowband, next_lowband2, LM,
                           Inlines.MULT16_16_P15(gain, side), fill >> B) << (B0 >> 1);
                     rebalance = sbits - (rebalance - ctx.remaining_bits);
                     if (rebalance > 3 << EntropyCoder.BITRES && itheta != 16384)
                         mbits += rebalance - (3 << EntropyCoder.BITRES);
-                    cm |= quant_partition_decode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm |= quant_partition_decode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM,
                           Inlines.MULT16_16_P15(gain, mid), fill);
                 }
@@ -1437,7 +1554,7 @@ namespace Concentus.Celt
                      };
 
         /* This function is responsible for encoding and decoding a band for the mono case. */
-        internal static uint quant_band_encode(band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr,
+        internal static uint quant_band_encode(ref band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr,
               int N, int b, int B, Span<int> lowband, int lowband_ptr,
               int LM, Span<int> lowband_out, int lowband_out_ptr,
               int gain, Span<int> lowband_scratch, int lowband_scratch_ptr, int fill)
@@ -1463,7 +1580,7 @@ namespace Concentus.Celt
             /* Special case for one sample */
             if (N == 1)
             {
-                return quant_band_n1_encode(ctx, encodedData, X, X_ptr, null, 0, b, lowband_out, lowband_out_ptr);
+                return quant_band_n1_encode(ref ctx, encodedData, X, X_ptr, null, 0, b, lowband_out, lowband_out_ptr);
             }
 
             if (tf_change > 0)
@@ -1510,7 +1627,7 @@ namespace Concentus.Celt
                     deinterleave_hadamard(lowband, lowband_ptr, N_B >> recombine, B0 << recombine, longBlocks);
             }
 
-            cm = quant_partition_encode(ctx, encodedData, X, X_ptr, N, b, B, lowband, lowband_ptr, LM, gain, fill);
+            cm = quant_partition_encode(ref ctx, encodedData, X, X_ptr, N, b, B, lowband, lowband_ptr, LM, gain, fill);
 
             /* This code is used by the decoder and by the resynthesis-enabled encoder */
             if (resynth != 0)
@@ -1553,7 +1670,7 @@ namespace Concentus.Celt
         }
 
         /* This function is responsible for encoding and decoding a band for the mono case. */
-        internal static uint quant_band_decode(band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr,
+        internal static uint quant_band_decode(ref band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr,
               int N, int b, int B, Span<int> lowband, int lowband_ptr,
               int LM, Span<int> lowband_out, int lowband_out_ptr,
               int gain, Span<int> lowband_scratch, int lowband_scratch_ptr, int fill)
@@ -1579,7 +1696,7 @@ namespace Concentus.Celt
             /* Special case for one sample */
             if (N == 1)
             {
-                return quant_band_n1_decode(ctx, encodedData, X, X_ptr, null, 0, b, lowband_out, lowband_out_ptr);
+                return quant_band_n1_decode(ref ctx, encodedData, X, X_ptr, null, 0, b, lowband_out, lowband_out_ptr);
             }
 
             if (tf_change > 0)
@@ -1623,7 +1740,7 @@ namespace Concentus.Celt
                     deinterleave_hadamard(lowband, lowband_ptr, N_B >> recombine, B0 << recombine, longBlocks);
             }
 
-            cm = quant_partition_decode(ctx, encodedData, X, X_ptr, N, b, B, lowband, lowband_ptr, LM, gain, fill);
+            cm = quant_partition_decode(ref ctx, encodedData, X, X_ptr, N, b, B, lowband, lowband_ptr, LM, gain, fill);
 
             /* This code is used by the decoder and by the resynthesis-enabled encoder */
             if (resynth != 0)
@@ -1666,7 +1783,7 @@ namespace Concentus.Celt
         }
 
         /* This function is responsible for encoding and decoding a band for the stereo case. */
-        internal static uint quant_band_stereo_encode(band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr,
+        internal static uint quant_band_stereo_encode(ref band_ctx ctx, Span<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr,
               int N, int b, int B, Span<int> lowband, int lowband_ptr,
               int LM, Span<int> lowband_out, int lowband_out_ptr,
               Span<int> lowband_scratch, int lowband_scratch_ptr, int fill)
@@ -1679,7 +1796,7 @@ namespace Concentus.Celt
             int mbits, sbits, delta;
             int itheta;
             int qalloc;
-            split_ctx sctx = new split_ctx(); // porting note: stack var
+            split_ctx sctx = new split_ctx();
             int orig_fill;
             EntropyCoder ec; //porting note: pointer
 
@@ -1688,11 +1805,11 @@ namespace Concentus.Celt
             /* Special case for one sample */
             if (N == 1)
             {
-                return quant_band_n1_encode(ctx, encodedData, X, X_ptr, Y, Y_ptr, b, lowband_out, lowband_out_ptr);
+                return quant_band_n1_encode(ref ctx, encodedData, X, X_ptr, Y, Y_ptr, b, lowband_out, lowband_out_ptr);
             }
 
             orig_fill = fill;
-            compute_theta_encode(ctx, sctx, encodedData, X, X_ptr, Y, Y_ptr, N, ref b, B, B, LM, 1, ref fill);
+            compute_theta_encode(ref ctx, ref sctx, encodedData, X, X_ptr, Y, Y_ptr, N, ref b, B, B, LM, 1, ref fill);
 
             inv = sctx.inv;
             imid = sctx.imid;
@@ -1744,7 +1861,7 @@ namespace Concentus.Celt
                 sign = 1 - 2 * sign;
                 /* We use orig_fill here because we want to fold the side, but if
                    itheta==16384, we'll have cleared the low bits of fill. */
-                cm = quant_band_encode(ctx, encodedData, x2, x2_ptr, N, mbits, B, lowband, lowband_ptr,
+                cm = quant_band_encode(ref ctx, encodedData, x2, x2_ptr, N, mbits, B, lowband, lowband_ptr,
                       LM, lowband_out, lowband_out_ptr, CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, orig_fill);
 
                 /* We don't split N=2 bands, so cm is either 1 or 0 (for a fold-collapse),
@@ -1780,7 +1897,7 @@ namespace Concentus.Celt
                 {
                     /* In stereo mode, we do not apply a scaling to the mid because we need the normalized
                        mid for folding later. */
-                    cm = quant_band_encode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm = quant_band_encode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM, lowband_out, lowband_out_ptr,
                           CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, fill);
                     rebalance = mbits - (rebalance - ctx.remaining_bits);
@@ -1789,7 +1906,7 @@ namespace Concentus.Celt
 
                     /* For a stereo split, the high bits of fill are always zero, so no
                        folding will be done to the side. */
-                    cm |= quant_band_encode(ctx, encodedData, Y, Y_ptr, N, sbits, B,
+                    cm |= quant_band_encode(ref ctx, encodedData, Y, Y_ptr, N, sbits, B,
                           null, 0, LM, null, 0,
                           side, null, 0, fill >> B);
                 }
@@ -1797,7 +1914,7 @@ namespace Concentus.Celt
                 {
                     /* For a stereo split, the high bits of fill are always zero, so no
                        folding will be done to the side. */
-                    cm = quant_band_encode(ctx, encodedData, Y, Y_ptr, N, sbits, B,
+                    cm = quant_band_encode(ref ctx, encodedData, Y, Y_ptr, N, sbits, B,
                           null, 0, LM, null, 0,
                           side, null, 0, fill >> B);
                     rebalance = sbits - (rebalance - ctx.remaining_bits);
@@ -1805,7 +1922,7 @@ namespace Concentus.Celt
                         mbits += rebalance - (3 << EntropyCoder.BITRES);
                     /* In stereo mode, we do not apply a scaling to the mid because we need the normalized
                        mid for folding later. */
-                    cm |= quant_band_encode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm |= quant_band_encode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM, lowband_out, lowband_out_ptr,
                           CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, fill);
                 }
@@ -1831,7 +1948,7 @@ namespace Concentus.Celt
         }
 
         /* This function is responsible for encoding and decoding a band for the stereo case. */
-        internal static uint quant_band_stereo_decode(band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr,
+        internal static uint quant_band_stereo_decode(ref band_ctx ctx, ReadOnlySpan<byte> encodedData, Span<int> X, int X_ptr, Span<int> Y, int Y_ptr,
               int N, int b, int B, Span<int> lowband, int lowband_ptr,
               int LM, Span<int> lowband_out, int lowband_out_ptr,
               Span<int> lowband_scratch, int lowband_scratch_ptr, int fill)
@@ -1844,7 +1961,7 @@ namespace Concentus.Celt
             int mbits, sbits, delta;
             int itheta;
             int qalloc;
-            split_ctx sctx = new split_ctx(); // porting note: stack var
+            split_ctx sctx = new split_ctx();
             int orig_fill;
             EntropyCoder ec; //porting note: pointer
 
@@ -1853,11 +1970,11 @@ namespace Concentus.Celt
             /* Special case for one sample */
             if (N == 1)
             {
-                return quant_band_n1_decode(ctx, encodedData, X, X_ptr, Y, Y_ptr, b, lowband_out, lowband_out_ptr);
+                return quant_band_n1_decode(ref ctx, encodedData, X, X_ptr, Y, Y_ptr, b, lowband_out, lowband_out_ptr);
             }
 
             orig_fill = fill;
-            compute_theta_decode(ctx, sctx, encodedData, X, X_ptr, Y, Y_ptr, N, ref b, B, B, LM, 1, ref fill);
+            compute_theta_decode(ref ctx, ref sctx, encodedData, X, X_ptr, Y, Y_ptr, N, ref b, B, B, LM, 1, ref fill);
 
             inv = sctx.inv;
             imid = sctx.imid;
@@ -1907,7 +2024,7 @@ namespace Concentus.Celt
                 sign = 1 - 2 * sign;
                 /* We use orig_fill here because we want to fold the side, but if
                    itheta==16384, we'll have cleared the low bits of fill. */
-                cm = quant_band_decode(ctx, encodedData, x2, x2_ptr, N, mbits, B, lowband, lowband_ptr,
+                cm = quant_band_decode(ref ctx, encodedData, x2, x2_ptr, N, mbits, B, lowband, lowband_ptr,
                       LM, lowband_out, lowband_out_ptr, CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, orig_fill);
 
                 /* We don't split N=2 bands, so cm is either 1 or 0 (for a fold-collapse),
@@ -1943,7 +2060,7 @@ namespace Concentus.Celt
                 {
                     /* In stereo mode, we do not apply a scaling to the mid because we need the normalized
                        mid for folding later. */
-                    cm = quant_band_decode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm = quant_band_decode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM, lowband_out, lowband_out_ptr,
                           CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, fill);
                     rebalance = mbits - (rebalance - ctx.remaining_bits);
@@ -1952,7 +2069,7 @@ namespace Concentus.Celt
 
                     /* For a stereo split, the high bits of fill are always zero, so no
                        folding will be done to the side. */
-                    cm |= quant_band_decode(ctx, encodedData, Y, Y_ptr, N, sbits, B,
+                    cm |= quant_band_decode(ref ctx, encodedData, Y, Y_ptr, N, sbits, B,
                           null, 0, LM, null, 0,
                           side, null, 0, fill >> B);
                 }
@@ -1960,7 +2077,7 @@ namespace Concentus.Celt
                 {
                     /* For a stereo split, the high bits of fill are always zero, so no
                        folding will be done to the side. */
-                    cm = quant_band_decode(ctx, encodedData, Y, Y_ptr, N, sbits, B,
+                    cm = quant_band_decode(ref ctx, encodedData, Y, Y_ptr, N, sbits, B,
                           null, 0, LM, null, 0,
                           side, null, 0, fill >> B);
                     rebalance = sbits - (rebalance - ctx.remaining_bits);
@@ -1968,7 +2085,7 @@ namespace Concentus.Celt
                         mbits += rebalance - (3 << EntropyCoder.BITRES);
                     /* In stereo mode, we do not apply a scaling to the mid because we need the normalized
                        mid for folding later. */
-                    cm |= quant_band_decode(ctx, encodedData, X, X_ptr, N, mbits, B,
+                    cm |= quant_band_decode(ref ctx, encodedData, X, X_ptr, N, mbits, B,
                           lowband, lowband_ptr, LM, lowband_out, lowband_out_ptr,
                           CeltConstants.Q15ONE, lowband_scratch, lowband_scratch_ptr, fill);
                 }
@@ -1998,7 +2115,7 @@ namespace Concentus.Celt
               int[][] bandE, int[] pulses, int shortBlocks, int spread,
               int dual_stereo, int intensity, int[] tf_res, int total_bits,
               int balance, EntropyCoder ec, Span<byte> encodedData, int LM, int codedBands,
-              ref uint seed)
+              ref uint seed, ref int[] norm_buffer)
         {
             int i;
             int remaining_bits;
@@ -2014,7 +2131,7 @@ namespace Concentus.Celt
             int C = Y_ != null ? 2 : 1;
             int norm_offset;
             int resynth = encode == 0 ? 1 : 0;
-            band_ctx ctx = new band_ctx(); // porting note: stack var
+            band_ctx ctx = new band_ctx();
 
             M = 1 << LM;
             B = (shortBlocks != 0) ? M : 1;
@@ -2022,7 +2139,7 @@ namespace Concentus.Celt
 
             /* No need to allocate norm for the last band because we don't need an
                output in that band. */
-            norm = new int[(C * (M * eBands[m.nbEBands - 1] - norm_offset))];
+            norm = Arrays.Scratch(ref norm_buffer, (C * (M * eBands[m.nbEBands - 1] - norm_offset)), false);
             norm2 = M * eBands[m.nbEBands - 1] - norm_offset;
 
             /* We can use the last band as scratch space because we don't need that
@@ -2152,7 +2269,7 @@ namespace Concentus.Celt
                 if (dual_stereo != 0)
                 {
                     x_cm = quant_band_encode(
-                        ctx,
+                        ref ctx,
                         encodedData,
                         X,
                         X_ptr,
@@ -2169,7 +2286,7 @@ namespace Concentus.Celt
                         lowband_scratch_ptr,
                         (int)x_cm);
                     y_cm = quant_band_encode(
-                        ctx,
+                        ref ctx,
                         encodedData,
                         Y,
                         Y_ptr,
@@ -2191,7 +2308,7 @@ namespace Concentus.Celt
                     if (Y != null)
                     {
                         x_cm = quant_band_stereo_encode(
-                            ctx,
+                            ref ctx,
                             encodedData,
                             X,
                             X_ptr,
@@ -2212,7 +2329,7 @@ namespace Concentus.Celt
                     else
                     {
                         x_cm = quant_band_encode(
-                            ctx,
+                            ref ctx,
                             encodedData,
                             X,
                             X_ptr,
@@ -2247,7 +2364,7 @@ namespace Concentus.Celt
               int[][] bandE, int[] pulses, int shortBlocks, int spread,
               int dual_stereo, int intensity, int[] tf_res, int total_bits,
               int balance, EntropyCoder ec, ReadOnlySpan<byte> encodedData, int LM, int codedBands,
-              ref uint seed)
+              ref uint seed, ref int[] norm_buffer)
         {
             int i;
             int remaining_bits;
@@ -2263,7 +2380,7 @@ namespace Concentus.Celt
             int C = Y_ != null ? 2 : 1;
             int norm_offset;
             int resynth = encode == 0 ? 1 : 0;
-            band_ctx ctx = new band_ctx(); // porting note: stack var
+            band_ctx ctx = new band_ctx();
 
             M = 1 << LM;
             B = (shortBlocks != 0) ? M : 1;
@@ -2271,7 +2388,7 @@ namespace Concentus.Celt
 
             /* No need to allocate norm for the last band because we don't need an
                output in that band. */
-            norm = new int[(C * (M * eBands[m.nbEBands - 1] - norm_offset))];
+            norm = Arrays.Scratch(ref norm_buffer, (C * (M * eBands[m.nbEBands - 1] - norm_offset)), false);
             norm2 = M * eBands[m.nbEBands - 1] - norm_offset;
 
             /* We can use the last band as scratch space because we don't need that
@@ -2401,7 +2518,7 @@ namespace Concentus.Celt
                 if (dual_stereo != 0)
                 {
                     x_cm = quant_band_decode(
-                        ctx,
+                        ref ctx,
                         encodedData,
                         X,
                         X_ptr,
@@ -2418,7 +2535,7 @@ namespace Concentus.Celt
                         lowband_scratch_ptr,
                         (int)x_cm);
                     y_cm = quant_band_decode(
-                        ctx,
+                        ref ctx,
                         encodedData,
                         Y,
                         Y_ptr,
@@ -2440,7 +2557,7 @@ namespace Concentus.Celt
                     if (Y != null)
                     {
                         x_cm = quant_band_stereo_decode(
-                            ctx,
+                            ref ctx,
                             encodedData,
                             X,
                             X_ptr,
@@ -2461,7 +2578,7 @@ namespace Concentus.Celt
                     else
                     {
                         x_cm = quant_band_decode(
-                            ctx,
+                            ref ctx,
                             encodedData,
                             X,
                             X_ptr,

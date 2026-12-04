@@ -41,11 +41,16 @@ namespace Concentus.Celt
     using Concentus.Common.CPlusPlus;
     using System;
     using System.Diagnostics;
+    using System.Numerics;
+#if NET7_0_OR_GREATER
+    using System.Runtime.Intrinsics;
+    using VEC = System.Runtime.Intrinsics.Vector128;
+#endif
 
     internal static class Pitch
     {
         internal static void find_best_pitch(Span<int> xcorr, Span<int> y, int len,
-                                    int max_pitch, int[]best_pitch,
+                                    int max_pitch, Span<int> best_pitch,
                                     int yshift, int maxcorr
                                     )
         {
@@ -98,11 +103,15 @@ namespace Concentus.Celt
             }
         }
 
-        internal static void celt_fir5(int[] x,
-                int[] num,
-                int[] y,
+#if NET8_0_OR_GREATER
+        // its stackalloc of no zeroing: written whole before it is read
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+#endif
+        internal static void celt_fir5(Span<int> x,
+                Span<int> num,
+                Span<int> y,
                 int N,
-                int[] mem)
+                Span<int> mem)
         {
             int i;
             int num0, num1, num2, num3, num4;
@@ -117,7 +126,30 @@ namespace Concentus.Celt
             mem2 = mem[2];
             mem3 = mem[3];
             mem4 = mem[4];
-            for (i = 0; i < N; i++)
+            i = 0;
+#if NET7_0_OR_GREATER
+            // of four at a time, of the scalar's operations: the input of a copy behind its memory, as the output is written
+            //  over it
+            if (VEC.IsHardwareAccelerated && N >= 8 && N <= 2048)
+            {
+                Span<int> t = stackalloc int[N + 5];
+                t[0] = mem4; t[1] = mem3; t[2] = mem2; t[3] = mem1; t[4] = mem0;
+                x.Slice(0, N).CopyTo(t.Slice(5));
+                ref int tr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(t);
+                ref int yr = ref System.Runtime.InteropServices.MemoryMarshal.GetReference(y);
+                var v0 = VEC.Create(num0); var v1 = VEC.Create(num1); var v2 = VEC.Create(num2); var v3 = VEC.Create(num3); var v4 = VEC.Create(num4);
+                var half = VEC.Create(1 << (CeltConstants.SIG_SHIFT - 1));
+                for (; i <= N - 4; i += 4)
+                {
+                    var sum = VEC.ShiftLeft(VEC.LoadUnsafe(ref tr, (nuint)(i + 5)), CeltConstants.SIG_SHIFT)
+                        + v0 * VEC.LoadUnsafe(ref tr, (nuint)(i + 4)) + v1 * VEC.LoadUnsafe(ref tr, (nuint)(i + 3)) + v2 * VEC.LoadUnsafe(ref tr, (nuint)(i + 2))
+                        + v3 * VEC.LoadUnsafe(ref tr, (nuint)(i + 1)) + v4 * VEC.LoadUnsafe(ref tr, (nuint)i);
+                    VEC.ShiftRightArithmetic(sum + half, CeltConstants.SIG_SHIFT).StoreUnsafe(ref yr, (nuint)i);
+                }
+                mem0 = t[i + 4]; mem1 = t[i + 3]; mem2 = t[i + 2]; mem3 = t[i + 1]; mem4 = t[i];
+            }
+#endif
+            for (; i < N; i++)
             {
                 int sum = Inlines.SHL32(Inlines.EXTEND32(x[i]), CeltConstants.SIG_SHIFT);
                 sum = Inlines.MAC16_16(sum, num0, (mem0));
@@ -140,14 +172,14 @@ namespace Concentus.Celt
         }
 
 
-        internal static void pitch_downsample(int[][] x, int[] x_lp, int len, int C)
+        internal static void pitch_downsample(int[][] x, Span<int> x_lp, int len, int C)
         {
             int i;
-            int[] ac = new int[5];
+            Span<int> ac = stackalloc int[5];
             int tmp = CeltConstants.Q15ONE;
-            int[] lpc = new int[4];
-            int[] mem = new int[] { 0, 0, 0, 0, 0 };
-            int[] lpc2 = new int[5];
+            Span<int> lpc = stackalloc int[4];
+            Span<int> mem = stackalloc int[5];
+            Span<int> lpc2 = stackalloc int[5];
             int c1 = ((short)(0.5 + (0.8f) * (((int)1) << (15))))/*Inlines.QCONST16(0.8f, 15)*/;
 
             int shift;
@@ -166,7 +198,23 @@ namespace Concentus.Celt
                 shift++;
 
             int halflen = len >> 1; // cached for performance
-            for (i = 1; i < halflen; i++)
+            i = 1;
+#if NET7_0_OR_GREATER
+            // of four at a time, of the scalar's operations: of the pairs as 64 bits, their low halves the odd and their high
+            //  the even
+            if (VEC.IsHardwareAccelerated)
+            {
+                ref int xr = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(x[0]);
+                for (; i <= halflen - 4 && 2 * i + 8 < x[0].Length && i + 3 < x_lp.Length; i += 4)
+                {
+                    var a = VEC.LoadUnsafe(ref xr, (nuint)(2 * i - 1)).AsInt64(); var b = VEC.LoadUnsafe(ref xr, (nuint)(2 * i + 3)).AsInt64();
+                    var odd = VEC.Narrow(a, b); var even = VEC.Narrow(VEC.ShiftRightLogical(a, 32), VEC.ShiftRightLogical(b, 32));
+                    var next = VEC.Narrow(VEC.LoadUnsafe(ref xr, (nuint)(2 * i + 1)).AsInt64(), VEC.LoadUnsafe(ref xr, (nuint)(2 * i + 5)).AsInt64());
+                    VEC.ShiftRightArithmetic(VEC.ShiftRightArithmetic(VEC.ShiftRightArithmetic(odd + next, 1) + even, 1), shift).StoreUnsafe(ref x_lp[i]);
+                }
+            }
+#endif
+            for (; i < halflen; i++)
             {
                 x_lp[i] = (Inlines.SHR32(Inlines.HALF32(Inlines.HALF32(x[0][(2 * i - 1)] + x[0][(2 * i + 1)]) + x[0][2 * i]), shift));
             }
@@ -208,12 +256,12 @@ namespace Concentus.Celt
         }
 
         // Fixme: remove pointers and optimize
-        internal static void pitch_search(Span<int> x_lp, int x_lp_ptr, int[] y,
+        internal static void pitch_search(Span<int> x_lp, int x_lp_ptr, Span<int> y,
                   int len, int max_pitch, out int pitch)
         {
             int i, j;
             int lag;
-            int[] best_pitch = new int[] { 0, 0 };
+            Span<int> best_pitch = stackalloc int[2];
             int maxcorr;
             int xmax, ymax;
             int shift = 0;
@@ -223,9 +271,9 @@ namespace Concentus.Celt
             Inlines.OpusAssert(max_pitch > 0);
             lag = len + max_pitch;
 
-            int[] x_lp4 = new int[len >> 2];
-            int[] y_lp4 = new int[lag >> 2];
-            int[] xcorr = new int[max_pitch >> 1];
+            Span<int> x_lp4 = stackalloc int[len >> 2];
+            Span<int> y_lp4 = stackalloc int[lag >> 2];
+            Span<int> xcorr = stackalloc int[max_pitch >> 1];
 
             /* Downsample by 2 again */
             for (j = 0; j < len >> 2; j++)
@@ -265,7 +313,20 @@ namespace Concentus.Celt
                     continue;
                 }
                 sum = 0;
-                for (j = 0; j < len >> 1; j++)
+                j = 0;
+#if NET8_0_OR_GREATER
+                // of whole vectors: wrapping int sums of any order are the same
+                if (Vector.IsHardwareAccelerated)
+                {
+                    ref int xr = ref x_lp[x_lp_ptr];
+                    ref int yr = ref y[i];
+                    Vector<int> acc = Vector<int>.Zero;
+                    for (; j + Vector<int>.Count <= len >> 1; j += Vector<int>.Count)
+                        acc += Vector.ShiftRightArithmetic(Vector.LoadUnsafe(ref xr, (nuint)j) * Vector.LoadUnsafe(ref yr, (nuint)j), shift);
+                    sum = Vector.Sum(acc);
+                }
+#endif
+                for (; j < len >> 1; j++)
                     sum += Inlines.SHR32(Inlines.MULT16_16(x_lp[x_lp_ptr + j], y[i + j]), shift);
                 
                 xcorr[i] = Inlines.MAX32(-1, sum);
@@ -303,14 +364,18 @@ namespace Concentus.Celt
 
         private static readonly int[] second_check = { 0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2 };
 
-        internal static int remove_doubling(int[] x, int maxperiod, int minperiod,
+#if NET8_0_OR_GREATER
+        // its stackalloc of no zeroing: written whole before it is read
+        [System.Runtime.CompilerServices.SkipLocalsInit]
+#endif
+        internal static int remove_doubling(Span<int> x, int maxperiod, int minperiod,
             int N, ref int T0_, int prev_period, int prev_gain)
         {
             int k, i, T, T0;
             int g, g0;
             int pg;
             int yy, xx, xy, xy2;
-            Span<int> xcorr = new int[3];
+            Span<int> xcorr = stackalloc int[3];
             int best_xy, best_yy;
             int offset;
             int minperiod0 = minperiod;
@@ -324,8 +389,8 @@ namespace Concentus.Celt
                 T0_ = maxperiod - 1;
 
             T = T0 = T0_;
-            Span<int> yy_lookup = new int[maxperiod + 1];
-            Kernels.dual_inner_prod(x.AsSpan().Slice(x_ptr), x.AsSpan().Slice(x_ptr), x.AsSpan().Slice(x_ptr - T0), N, out xx, out xy);
+            Span<int> yy_lookup = stackalloc int[maxperiod + 1];
+            Kernels.dual_inner_prod(x.Slice(x_ptr), x.Slice(x_ptr), x.Slice(x_ptr - T0), N, out xx, out xy);
 
             yy_lookup[0] = xx;
             yy = xx;
@@ -375,7 +440,7 @@ namespace Concentus.Celt
                     T1b = Inlines.celt_udiv(2 * second_check[k] * T0 + k, 2 * k);
                 }
 
-                Kernels.dual_inner_prod(x.AsSpan().Slice(x_ptr), x.AsSpan().Slice(x_ptr - T1), x.AsSpan().Slice(x_ptr - T1b), N, out xy, out xy2);
+                Kernels.dual_inner_prod(x.Slice(x_ptr), x.Slice(x_ptr - T1), x.Slice(x_ptr - T1b), N, out xy, out xy2);
                 
                 xy += xy2;
                 yy = yy_lookup[T1] + yy_lookup[T1b];
@@ -432,7 +497,7 @@ namespace Concentus.Celt
 
             for (k = 0; k < 3; k++)
             {
-                xcorr[k] = Kernels.celt_inner_prod(x.AsSpan().Slice(x_ptr), x.AsSpan().Slice(x_ptr - (T + k - 1)), N);
+                xcorr[k] = Kernels.celt_inner_prod(x.Slice(x_ptr), x.Slice(x_ptr - (T + k - 1)), N);
             }
 
             if ((xcorr[2] - xcorr[0]) > Inlines.MULT16_32_Q15(((short)(0.5 + (.7f) * (((int)1) << (15))))/*Inlines.QCONST16(.7f, 15)*/, xcorr[1] - xcorr[0]))
