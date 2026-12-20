@@ -381,7 +381,8 @@ namespace Concentus.Silk
         /// <param name="inv_quant_step_size_Q6">(I) Inverse quantization step size</param>
         /// <param name="mu_Q20">(I) R/D tradeoff</param>
         /// <param name="order">(I) Number of input values</param>
-        /// <returns>RD value in Q25</returns>
+        /// <param name="limit_Q25">(I) The RD value to improve on: the search stops when it cannot go below it any more</param>
+        /// <returns>RD value in Q25; one not below the limit only says that the limit was not improved</returns>
         /// Fixme: Optimize this method!
         internal static int silk_NLSF_del_dec_quant(
             sbyte[] indices,
@@ -393,8 +394,17 @@ namespace Concentus.Silk
             int quant_step_size_Q16,
             short inv_quant_step_size_Q6,
             int mu_Q20,
-            short order)
+            short order,
+            int limit_Q25)
         {
+#if NET8_0_OR_GREATER
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            {
+                return NLSFVector.silk_NLSF_del_dec_quant(
+                    indices, x_Q10, w_Q5, pred_coef_Q8, ec_ix, ec_rates_Q5, quant_step_size_Q16, inv_quant_step_size_Q6, mu_Q20, order, limit_Q25);
+            }
+#endif
+
             int i, j, nStates, ind_tmp, ind_min_max, ind_max_min, in_Q10, res_Q10;
             int pred_Q10, diff_Q10, out0_Q10, out1_Q10, rate0_Q5, rate1_Q5;
             int RD_tmp_Q25, min_Q25, min_max_Q25, max_min_Q25, pred_coef_Q16;
@@ -452,6 +462,7 @@ namespace Concentus.Silk
             {
                 pred_coef_Q16 = Inlines.silk_LSHIFT((int)pred_coef_Q8[i], 8);
                 in_Q10 = x_Q10[i];
+                min_Q25 = int.MaxValue;
 
                 for (j = 0; j < nStates; j++)
                 {
@@ -509,6 +520,13 @@ namespace Concentus.Silk
                     RD_Q25[j] = Inlines.silk_SMLABB(Inlines.silk_MLA(RD_tmp_Q25, Inlines.silk_SMULBB(diff_Q10, diff_Q10), w_Q5[i]), mu_Q20, rate0_Q5);
                     diff_Q10 = Inlines.silk_SUB16((short)(in_Q10), (short)(out1_Q10));
                     RD_Q25[j + nStates] = Inlines.silk_SMLABB(Inlines.silk_MLA(RD_tmp_Q25, Inlines.silk_SMULBB(diff_Q10, diff_Q10), w_Q5[i]), mu_Q20, rate1_Q5);
+                    min_Q25 = Inlines.silk_min_32(min_Q25, Inlines.silk_min_32(RD_Q25[j], RD_Q25[j + nStates]));
+                }
+
+                // the RD values only grow from here on
+                if (min_Q25 >= limit_Q25)
+                {
+                    return min_Q25;
                 }
 
                 if (nStates <= (SilkConstants.NLSF_QUANT_DEL_DEC_STATES >> 1))
@@ -663,6 +681,7 @@ namespace Concentus.Silk
             byte[] pCB = psNLSF_CB.CB1_NLSF_Q8;
             int iCDF_ptr;
             int pCB_element;
+            int rate_Q25, W_min_Q5, RD_best_Q25 = int.MaxValue;
             
             Inlines.OpusAssert(nSurvivors <= SilkConstants.NLSF_VQ_MAX_SURVIVORS);
             Inlines.OpusAssert(signalType >= 0 && signalType <= 2);
@@ -708,28 +727,17 @@ namespace Concentus.Silk
                 }
 
                 // Modify input weights accordingly
+                W_min_Q5 = int.MaxValue;
                 for (i = 0; i < psNLSF_CB.order; i++)
                 {
                     W_adj_Q5[i] = (short)(Inlines.silk_DIV32_16(Inlines.silk_LSHIFT((int)pW_QW[i], 5), W_tmp_QW[i]));
+                    W_min_Q5 = Inlines.silk_min_32(W_min_Q5, W_adj_Q5[i]);
                 }
 
                 // Unpack entropy table indices and predictor for current CB1 index
                 silk_NLSF_unpack(ec_ix, pred_Q8, psNLSF_CB, ind1);
 
-                // Trellis quantizer
-                RD_Q25[s] = silk_NLSF_del_dec_quant(
-                    tempIndices2[s],
-                    res_Q10,
-                    W_adj_Q5,
-                    pred_Q8,
-                    ec_ix,
-                    psNLSF_CB.ec_Rates_Q5,
-                    psNLSF_CB.quantStepSize_Q16,
-                    psNLSF_CB.invQuantStepSize_Q6,
-                    NLSF_mu_Q20,
-                    psNLSF_CB.order);
-
-                // Add rate for first stage
+                // Rate for first stage
                 iCDF_ptr = (signalType >> 1) * psNLSF_CB.nVectors;
 
                 if (ind1 == 0)
@@ -742,7 +750,23 @@ namespace Concentus.Silk
                 }
 
                 bits_q7 = (8 << 7) - Inlines.silk_lin2log(prob_Q8);
-                RD_Q25[s] = Inlines.silk_SMLABB(RD_Q25[s], bits_q7, Inlines.silk_RSHIFT(NLSF_mu_Q20, 2));
+                rate_Q25 = Inlines.silk_SMULBB(bits_q7, Inlines.silk_RSHIFT(NLSF_mu_Q20, 2));
+
+                // Trellis quantizer
+                RD_Q25[s] = silk_NLSF_del_dec_quant(
+                    tempIndices2[s],
+                    res_Q10,
+                    W_adj_Q5,
+                    pred_Q8,
+                    ec_ix,
+                    psNLSF_CB.ec_Rates_Q5,
+                    psNLSF_CB.quantStepSize_Q16,
+                    psNLSF_CB.invQuantStepSize_Q6,
+                    NLSF_mu_Q20,
+                    psNLSF_CB.order,
+                    W_min_Q5 >= 0 ? RD_best_Q25 - rate_Q25 : int.MaxValue); // a weight that overflowed could lower the RD value
+                RD_Q25[s] = Inlines.silk_ADD32(RD_Q25[s], rate_Q25);
+                RD_best_Q25 = Inlines.silk_min_32(RD_best_Q25, RD_Q25[s]);
             }
 
             // Find the lowest rate-distortion error

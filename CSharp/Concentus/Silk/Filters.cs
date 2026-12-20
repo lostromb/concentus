@@ -60,6 +60,14 @@ namespace Concentus.Silk
             /* Order must be even */
             Inlines.OpusAssert((order & 1) == 0);
 
+#if NET8_0_OR_GREATER
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            {
+                WarpedFilterVector.Analysis(state, res_Q2, coef_Q13.AsSpan(coef_Q13_ptr, order), input.AsSpan(input_ptr, length), lambda_Q16);
+                return;
+            }
+#endif
+
             for (n = 0; n < length; n++)
             {
                 /* Output of lowpass section */

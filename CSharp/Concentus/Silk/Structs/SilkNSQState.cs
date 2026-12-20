@@ -39,7 +39,7 @@ namespace Concentus.Silk.Structs
     /// <summary>
     /// Noise shaping quantization state
     /// </summary>
-    internal class SilkNSQState
+    internal partial class SilkNSQState
     {
         /// <summary>
         /// Buffer for quantized output signal
@@ -884,6 +884,19 @@ namespace Concentus.Silk.Structs
             int SS_right;
 
             Inlines.OpusAssert(nStatesDelayedDecision > 0);
+
+#if NET8_0_OR_GREATER
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            {
+                silk_noise_shape_quantizer_del_dec_vector(
+                    psDelDec, signalType, x_Q10, pulses, pulses_ptr, xq, xq_ptr, sLTP_Q15, delayedGain_Q10,
+                    a_Q12, b_Q14.AsSpan(b_Q14_ptr), AR_shp_Q13.AsSpan(AR_shp_Q13_ptr), lag, HarmShapeFIRPacked_Q14,
+                    Tilt_Q14, LF_shp_Q14, Gain_Q16, Lambda_Q10, offset_Q10, length, subfr, shapingLPCOrder,
+                    predictLPCOrder, warping_Q16, nStatesDelayedDecision, ref smpl_buf_idx.Val, decisionDelay);
+                return;
+            }
+#endif
+
             sampleStates = new NSQ_sample_struct[2 * nStatesDelayedDecision];
             // [porting note] structs must be initialized manually here
             for (int c = 0; c < 2 * nStatesDelayedDecision; c++)
