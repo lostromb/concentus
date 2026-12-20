@@ -243,6 +243,7 @@ namespace Concentus.Structs
             if (len <= 1)
             {
                 data = null;
+                data_ptr = 0; /* an empty span cannot be sliced further on, where C only moves a NULL pointer */
                 /* In that case, don't conceal more than what the ToC says */
                 frame_size = Inlines.IMIN(frame_size, this.frame_size);
             }
