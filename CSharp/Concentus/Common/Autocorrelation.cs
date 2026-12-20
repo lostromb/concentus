@@ -239,6 +239,14 @@ namespace Concentus.Common
             Inlines.OpusAssert((order & 1) == 0);
             Inlines.OpusAssert(2 * QS - QC >= 0);
             
+#if NET8_0_OR_GREATER
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            {
+                Silk.WarpedFilterVector.Autocorrelation(corr_QC, input.AsSpan(0, length), warping_Q16, order);
+                length = 0;
+            }
+#endif
+
             /* Loop over samples */
             for (n = 0; n < length; n++)
             {

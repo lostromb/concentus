@@ -42,6 +42,10 @@ namespace Concentus.Celt
     using System;
     using System.Diagnostics;
     using System.Numerics;
+#if NET8_0_OR_GREATER
+    using System.Runtime.InteropServices;
+    using System.Runtime.Intrinsics;
+#endif
 
     internal static class Kernels
     {
@@ -173,6 +177,24 @@ namespace Concentus.Celt
             int x_ptr = x_idx;
             int y_ptr = y_idx;
             Inlines.OpusAssert(len >= 3);
+
+#if NET8_0_OR_GREATER
+            int vectorized = len & -Vector128<short>.Count;
+            if (Vector128.IsHardwareAccelerated && vectorized != 0)
+            {
+                xcorr_kernel_vector(x, x_idx, y, y_idx, ref sum0, ref sum1, ref sum2, ref sum3, vectorized);
+                for (j = vectorized; j < len; j++)
+                {
+                    sum0 = Inlines.MAC16_16(sum0, x[x_idx + j], y[y_idx + j]);
+                    sum1 = Inlines.MAC16_16(sum1, x[x_idx + j], y[y_idx + j + 1]);
+                    sum2 = Inlines.MAC16_16(sum2, x[x_idx + j], y[y_idx + j + 2]);
+                    sum3 = Inlines.MAC16_16(sum3, x[x_idx + j], y[y_idx + j + 3]);
+                }
+
+                return;
+            }
+#endif
+
             y_3 = 0; /* gcc doesn't realize that y_3 can't be used uninitialized */
             y_0 = y[y_ptr++];
             y_1 = y[y_ptr++];
@@ -236,6 +258,31 @@ namespace Concentus.Celt
                 sum3 = Inlines.MAC16_16(sum3, tmp, y_1);
             }
         }
+
+#if NET8_0_OR_GREATER
+        /// <summary>
+        /// xcorr_kernel for a length that is a multiple of eight
+        /// </summary>
+        private static void xcorr_kernel_vector(ReadOnlySpan<short> x, int x_idx, ReadOnlySpan<short> y, int y_idx, ref int sum0, ref int sum1, ref int sum2, ref int sum3, int len)
+        {
+            ref short px = ref MemoryMarshal.GetReference(x.Slice(x_idx, len));
+            ref short py = ref MemoryMarshal.GetReference(y.Slice(y_idx, len + 3));
+            Vector128<int> acc0 = Vector128<int>.Zero, acc1 = Vector128<int>.Zero, acc2 = Vector128<int>.Zero, acc3 = Vector128<int>.Zero;
+            for (nuint j = 0; j < (nuint)len; j += (nuint)Vector128<short>.Count)
+            {
+                Vector128<short> samples = Vector128.LoadUnsafe(ref px, j);
+                acc0 = VectorInlines.MAC16_16(acc0, samples, Vector128.LoadUnsafe(ref py, j));
+                acc1 = VectorInlines.MAC16_16(acc1, samples, Vector128.LoadUnsafe(ref py, j + 1));
+                acc2 = VectorInlines.MAC16_16(acc2, samples, Vector128.LoadUnsafe(ref py, j + 2));
+                acc3 = VectorInlines.MAC16_16(acc3, samples, Vector128.LoadUnsafe(ref py, j + 3));
+            }
+
+            sum0 += Vector128.Sum(acc0);
+            sum1 += Vector128.Sum(acc1);
+            sum2 += Vector128.Sum(acc2);
+            sum3 += Vector128.Sum(acc3);
+        }
+#endif
 
         internal static void xcorr_kernel(int[] x, int x_idx, int[] y, int y_idx, ref int sum0, ref int sum1, ref int sum2, ref int sum3, int len)
         {

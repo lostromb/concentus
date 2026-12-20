@@ -230,7 +230,17 @@ namespace Concentus.Silk
                     pres_Q14_ptr = pexc_Q14;
                 }
 
-                for (i = 0; i < psDec.subfr_length; i++)
+                i = 0;
+#if NET8_0_OR_GREATER
+                if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+                {
+                    DecodeCoreVector.Synthesis(sLPC_Q14, pres_Q14.AsSpan(pres_Q14_ptr, psDec.subfr_length), A_Q12.AsSpan(0, psDec.LPC_order),
+                        Gain_Q10, xq.Slice(pxq, psDec.subfr_length));
+                    i = psDec.subfr_length;
+                }
+#endif
+
+                for (; i < psDec.subfr_length; i++)
                 {
                     /* Short-term prediction */
                     Inlines.OpusAssert(psDec.LPC_order == 10 || psDec.LPC_order == 16);
